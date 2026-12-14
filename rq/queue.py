@@ -1543,13 +1543,17 @@ class Queue:
                 if not dependent_job_ids:
                     break
 
-                jobs_to_mark_ready = [
+                fetched_dependents = [
                     dependent_job
                     for dependent_job in self.job_class.fetch_many(
                         dependent_job_ids, connection=self.connection, serializer=self.serializer
                     )
                     if dependent_job
-                    and dependent_job.dependencies_are_met(
+                ]
+                jobs_to_mark_ready = [
+                    dependent_job
+                    for dependent_job in fetched_dependents
+                    if dependent_job.dependencies_are_met(
                         parent_job=job,
                         pipeline=pipe,
                         exclude_job_id=exclude_job_id,
@@ -1557,10 +1561,28 @@ class Queue:
                     )
                     and dependent_job.get_status(refresh=False) != JobStatus.CANCELED
                 ]
+                ready_id_set = {j.id for j in jobs_to_mark_ready}
+                remaining_dependents = [
+                    dependent_job
+                    for dependent_job in fetched_dependents
+                    if exclude_job_id
+                    and dependent_job.id not in ready_id_set
+                    and dependent_job.get_status(refresh=False) != JobStatus.CANCELED
+                ]
 
                 pipe.multi()
 
+                for dependent in remaining_dependents:
+                    pipe.srem(dependent.dependencies_key, exclude_job_id)
+
                 if not jobs_to_mark_ready:
+                    if remaining_dependents:
+                        if len(remaining_dependents) == len(dependent_job_ids):
+                            pipe.delete(dependents_key)
+                        else:
+                            pipe.srem(dependents_key, *[j.id for j in remaining_dependents])
+                        if pipeline is None:
+                            pipe.execute()
                     break
 
                 self.log.debug(
@@ -1588,12 +1610,12 @@ class Queue:
                     target_registry.register_jobs(group, pipeline=pipe)
                     job_ids_by_queue_name[queue_name] = [j.id for j in group]
 
-                # Only delete dependents_key if all dependents have been moved to ready
-                if len(jobs_to_mark_ready) == len(dependent_job_ids):
+                # Delete dependents_key if all dependents were moved to ready or unlinked
+                handled_ids = [j.id for j in jobs_to_mark_ready] + [j.id for j in remaining_dependents]
+                if len(handled_ids) == len(dependent_job_ids):
                     pipe.delete(dependents_key)
                 else:
-                    ready_job_ids = [j.id for j in jobs_to_mark_ready]
-                    pipe.srem(dependents_key, *ready_job_ids)
+                    pipe.srem(dependents_key, *handled_ids)
 
                 if pipeline is None:
                     pipe.execute()
